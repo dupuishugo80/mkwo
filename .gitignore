@@ -1,0 +1,9 @@
+# Tiré de la copie du jeu de son propriétaire ou des parties jouées : jamais publié
+data/
+node_modules/
+*.log
+*.cap
+*.db
+gate/gate
+gate/gate.exe
+.env

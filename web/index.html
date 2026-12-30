@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Courses</title>
+<style>
+:root { color-scheme: light dark; --bg:#f9f9f7; --card:#fcfcfb; --line:#e1e0d9; --ink:#0b0b0b; --soft:#52514e; --road:#d5d4cc; --cpu:#898781; --p1:#2a78d6; --p2:#eb6834; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0d0d0d; --card:#1a1a19; --line:#2c2c2a; --ink:#fff; --soft:#c3c2b7; --road:#383835; --cpu:#898781; --p1:#3987e5; --p2:#d95926; } }
+* { box-sizing: border-box; }
+body { margin:0; padding:20px; background:var(--bg); color:var(--ink); font:14px/1.45 system-ui,sans-serif; }
+h1 { font-size:20px; margin:0 0 2px; } h2 { font-size:14px; margin:0 0 8px; }
+p { margin:0 0 14px; color:var(--soft); }
+main { display:grid; grid-template-columns:200px minmax(0,1fr) 260px; gap:14px; align-items:start; }
+section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; }
+canvas { width:100%; height:440px; display:block; }
+button, select { font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:6px 12px; }
+button { cursor:pointer; } button:focus-visible, input:focus-visible, select:focus-visible { outline:2px solid var(--p1); outline-offset:2px; }
+#races button { display:block; width:100%; text-align:left; margin-bottom:6px; } #races button[aria-current=true] { border-color:var(--p1); font-weight:600; }
+#races small { display:block; color:var(--soft); font-weight:400; }
+.bar { display:flex; gap:10px; align-items:center; margin-top:10px; } .bar input { flex:1; min-width:60px; accent-color:var(--p1); }
+#clock { font-variant-numeric:tabular-nums; min-width:64px; text-align:right; }
+ol { list-style:none; margin:0; padding:0; font-variant-numeric:tabular-nums; }
+#rank li { display:flex; gap:8px; align-items:center; padding:1px 4px; } #rank b { width:22px; text-align:right; font-weight:400; color:var(--soft); }
+.human { font-weight:600; } .dot { width:9px; height:9px; border-radius:50%; background:var(--cpu); }
+#log { height:180px; overflow:auto; } #log li { display:grid; grid-template-columns:58px 90px 1fr; padding:1px 0; } #log time { color:var(--soft); }
+.logbar { display:flex; justify-content:space-between; align-items:baseline; } label { color:var(--soft); }
+@media (max-width:1000px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<h1>Courses</h1>
+<p id="status">Chargement…</p>
+<main>
+  <section><h2>Enregistrées</h2><div id="races"></div></section>
+  <div style="display:grid;gap:14px">
+    <section>
+      <canvas id="map" aria-label="Carte de la course"></canvas>
+      <div class="bar"><button id="play">Lecture</button><select id="speed" aria-label="Vitesse"><option value="1">×1</option><option value="2">×2</option><option value="4">×4</option></select><input id="seek" type="range" min="0" max="1" step="50" value="0" aria-label="Moment de la course"><span id="clock"></span></div>
+    </section>
+    <section><div class="logbar"><h2>Événements</h2><label><input type="checkbox" id="all"> Afficher les types inconnus</label></div><ol id="log"></ol></section>
+  </div>
+  <section><h2>Classement</h2><ol id="rank"></ol></section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id), css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n);
+const LABEL = { item_box: "touche une boîte", item_received: "reçoit un objet", item_used: "utilise un objet" };
+let race = null, now = 0, playing = false, follow = false, dirty = true, shown = "";
+const name = (k, human) => human ? `Joueur ${k + 1}` : `IA ${k + 1}`;
+const colour = (k, human) => human ? css(k % 2 ? "--p2" : "--p1") : css("--cpu");
+const time = (ms) => `${(ms / 1000).toFixed(1).replace(".", ",")} s`;
+
+function open(data, live) {
+  race = { id: data.id, karts: new Map(), events: data.events, first: 0, last: data.duration ?? 0, box: [Infinity, Infinity, -Infinity, -Infinity], live };
+  for (const s of data.samples) add(s);
+  follow = live; playing = !live; now = live ? race.last : race.first; dirty = true; shown = "";
+}
+function add([t, kart, human, x, z, place]) {
+  let k = race.karts.get(kart);
+  if (!k) race.karts.set(kart, k = { kart, human, s: [] });
+  k.s.push([t, x, z, place]);
+  race.first = Math.min(race.first, t); race.last = Math.max(race.last, t);
+  const b = race.box; b[0] = Math.min(b[0], x); b[1] = Math.min(b[1], z); b[2] = Math.max(b[2], x); b[3] = Math.max(b[3], z);
+}
+function at(s, t) {
+  let lo = 0, hi = s.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (s[m][0] <= t) lo = m; else hi = m - 1; }
+  const a = s[lo], b = s[lo + 1];
+  if (!b || t < a[0]) return a;
+  const u = Math.min(1, (t - a[0]) / (b[0] - a[0] || 1));
+  return [t, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, a[3]];
+}
+function draw() {
+  const c = $("map"), r = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight, g = c.getContext("2d");
+  if (c.width !== w * r || c.height !== h * r) { c.width = w * r; c.height = h * r; }
+  g.setTransform(r, 0, 0, r, 0, 0); g.clearRect(0, 0, w, h);
+  if (!race || !race.karts.size) return;
+  const [x0, z0, x1, z1] = race.box, k = Math.min((w - 40) / (x1 - x0 || 1), (h - 40) / (z1 - z0 || 1));
+  const px = (x) => w / 2 + (x - (x0 + x1) / 2) * k, pz = (z) => h / 2 + (z - (z0 + z1) / 2) * k;
+  g.strokeStyle = css("--road"); g.lineWidth = 9; g.lineJoin = g.lineCap = "round";
+  for (const { s } of race.karts.values()) { g.beginPath(); for (const [, x, z] of s) g.lineTo(px(x), pz(z)); g.stroke(); }
+  const list = [...race.karts.values()].map((q) => ({ ...q, p: at(q.s, now) })).sort((a, b) => a.human - b.human);
+  for (const q of list) {
+    g.beginPath(); g.arc(px(q.p[1]), pz(q.p[2]), q.human ? 7 : 4.5, 0, 7); g.fillStyle = colour(q.kart, q.human); g.fill();
+    g.lineWidth = 2; g.strokeStyle = css("--card"); g.stroke();
+    if (q.human) { g.fillStyle = css("--ink"); g.font = "600 12px system-ui"; g.fillText(name(q.kart, 1), px(q.p[1]) + 11, pz(q.p[2]) + 4 + (q.kart % 2 ? 12 : -6)); }
+  }
+  $("rank").replaceChildren(...list.sort((a, b) => a.p[3] - b.p[3] || a.kart - b.kart).map((q) => {
+    const li = document.createElement("li"), n = document.createElement("b"), d = document.createElement("span"), s = document.createElement("span");
+    n.textContent = q.p[3]; d.className = "dot"; d.style.background = colour(q.kart, q.human); s.textContent = name(q.kart, q.human); if (q.human) s.className = "human";
+    li.append(n, d, s); return li;
+  }));
+  const seen = race.events.filter((e) => e.t <= now && (LABEL[e.name] || $("all").checked)), key = `${race.id}:${seen.length}:${$("all").checked}`;
+  if (key !== shown) {
+    shown = key;
+    $("log").replaceChildren(...seen.slice(-200).reverse().map((e) => {
+      const li = document.createElement("li"), t = document.createElement("time"), n = document.createElement("span"), l = document.createElement("span");
+      t.textContent = time(e.t); n.textContent = e.kart === null ? "Course" : name(e.kart, e.human); if (e.human) n.className = "human"; l.textContent = LABEL[e.name] ?? `événement ${e.type}`;
+      li.append(t, n, l); return li;
+    }));
+  }
+  const seek = $("seek"); seek.min = race.first; seek.max = race.last; seek.value = now;
+  $("clock").textContent = time(now); $("play").textContent = follow ? "En direct" : playing ? "Pause" : "Lecture";
+}
+let before = performance.now();
+function frame(n) {
+  if (race && playing && !follow) { now += (n - before) * $("speed").value; if (now >= race.last) { now = race.last; playing = false; } dirty = true; }
+  if (race && follow) { if (now !== race.last) dirty = true; now = race.last; }
+  before = n;
+  if (dirty) { dirty = false; draw(); }
+  requestAnimationFrame(frame);
+}
+async function load(id, live) { const r = await fetch(`/api/races/${id}`); if (r.ok) { open(await r.json(), live); await list(); } }
+async function list() {
+  const { races, live } = await (await fetch("/api/races")).json();
+  $("status").textContent = live.length ? "Une course est en direct." : races.length ? "Aucune course en direct. Choisis une course à revoir." : "Aucune course pour l’instant. La prochaine s’affichera ici toute seule.";
+  $("races").replaceChildren(...races.map((r) => {
+    const b = document.createElement("button"), s = document.createElement("small"), on = live.includes(r.id);
+    b.textContent = `Course ${r.id}`; b.setAttribute("aria-current", race?.id === r.id);
+    s.textContent = `${new Date(r.startedAt).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })} · ${on ? "en direct" : time(r.duration ?? 0)}`;
+    b.append(s); b.onclick = () => load(r.id, on); return b;
+  }));
+  return { races, live };
+}
+$("play").onclick = () => { if (follow) { follow = false; playing = false; } else { if (now >= race?.last) now = race.first; playing = !playing; } dirty = true; };
+$("seek").oninput = (e) => { follow = false; now = +e.target.value; dirty = true; };
+$("all").onchange = () => { dirty = true; };
+addEventListener("resize", () => { dirty = true; });
+const live = new EventSource("/api/live");
+live.addEventListener("start", (e) => load(JSON.parse(e.data).id, true));
+live.addEventListener("samples", (e) => { for (const [id, ...s] of JSON.parse(e.data)) if (race?.live && race.id === id) add(s); dirty = true; });
+live.addEventListener("event", (e) => { const v = JSON.parse(e.data); if (race?.live && race.id === v.race) { race.events.push(v); dirty = true; } });
+live.addEventListener("end", (e) => { const { id } = JSON.parse(e.data); if (race?.id === id) { race.live = false; follow = false; } list(); dirty = true; });
+list().then(({ races, live }) => { const id = live[0] ?? races[0]?.id; if (id) load(id, live.length > 0); requestAnimationFrame(frame); });
+</script>
+</body>
+</html>

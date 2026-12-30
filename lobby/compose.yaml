@@ -1,0 +1,13 @@
+name: mkw-test
+
+services:
+  lobby:
+    build: .
+    image: mkw-lobby:test
+    restart: unless-stopped
+    ports:
+      - "11461:11461/udp"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m

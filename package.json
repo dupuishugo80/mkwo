@@ -1,0 +1,11 @@
+{
+  "name": "mkwo",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/server.ts",
+    "replay": "node src/replay.ts",
+    "test": "node --test src/*.test.ts"
+  }
+}

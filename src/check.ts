@@ -1,0 +1,20 @@
+import { writeFileSync } from "node:fs";
+import { readCapture } from "./capture.ts";
+import { FeedReader } from "./feed.ts";
+import { RaceTracker } from "./race.ts";
+import type { Sample } from "./race.ts";
+
+const [cap, keys, out] = process.argv.slice(2);
+const tracker = new RaceTracker(), samples: Sample[] = [], counts: Record<string, number> = {};
+let started = 0;
+tracker.on("start", (at) => { started = at; console.log("start", at); });
+tracker.on("sample", (s) => samples.push(s));
+tracker.on("event", (e) => { counts[e.name] = (counts[e.name] ?? 0) + 1; });
+tracker.on("end", (d) => console.log("end", d));
+const reader = new FeedReader((at, sender, m) => tracker.message(at, sender, m));
+const c = readCapture(cap!, keys!), before = performance.now();
+for (const k of c.keys) reader.write(k);
+for (const p of c.packets) reader.write(p.bytes);
+tracker.finish();
+console.log(reader.stats, samples.length, "samples", counts, Math.round(performance.now() - before), "ms");
+if (out) writeFileSync(out, JSON.stringify({ started, samples: samples.map((s) => [s.t, s.kart, s.x, s.y, s.z, s.place]) }));
