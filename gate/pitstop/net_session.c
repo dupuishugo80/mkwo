@@ -366,7 +366,7 @@ static void deliver(NetSession *s, const uint8_t *b, int len) {
 static void route(NetSession *s, int src, const uint8_t *b, int len) {
     uint32_t dst = ld32(b + 6), bc = broadcast_of(s);
     int all = dst == bc || dst == 0xffffffffu;
-    if (src && (all || dst == vip_of(s, 0))) deliver(s, b, len);
+    if (src) deliver(s, b, len);   // mkwo: the server also reads what the stations send each other
     for (int i = 0; i < PEERS; i++) {
         Peer *p = &s->peers[i];
         if (p->st != P_JOINED || p->node == src) continue;

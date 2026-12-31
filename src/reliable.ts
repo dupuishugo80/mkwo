@@ -6,7 +6,7 @@ const LANES = 8;
 const after = (a: number, b: number) => ((a - b + 0x10000) & 0xffff) < 0x8000;
 
 // One stream of numbered messages between two stations, repeated until acknowledged. Header: flags (0x0f on the first
-// message, 7 on the others, 0 for an acknowledgement), size, number, oldest number not yet acknowledged, 7, mask of the
+// message, whose number a sender chooses, 7 on the others, 0 for an acknowledgement), size, number, oldest number not yet acknowledged, 7, mask of the
 // receivers. An acknowledgement gives, for each of the 8 stations, the next number expected and 128 bits for the
 // numbers received beyond it.
 export class ReliableStream {
@@ -20,6 +20,7 @@ export class ReliableStream {
   #early = new Map<number, Buffer>();
   #waiting = new Map<number, { data: Buffer; sentAt: number }>();
   #ackDue = false;
+  #started = false;
 
   constructor(protocol: number, port: number, me: number, peer: number) {
     this.protocol = protocol, this.port = port, this.me = me, this.peer = peer;
@@ -71,6 +72,8 @@ export class ReliableStream {
     }
     this.#ackDue = true;
     const number = b.readUInt16BE(3), out: Buffer[] = [];
+    if (b[0] === 0x0f && !this.#started) this.#started = true, this.#expected = number;
+    if (!this.#started) return [];
     if (after(number, this.#expected)) this.#early.set(number, Buffer.from(body));
     for (let m; (m = this.#early.get(this.#expected)); this.#expected = (this.#expected + 1) & 0xffff) {
       this.#early.delete(this.#expected);

@@ -2,6 +2,7 @@
 // it. The master server drives it over stdin/stdout, each frame: u8 kind, u16 length (little-endian), body.
 //   in   'I' NetworkInfo (0x480) + SecurityConfig (0x44): opens the room      'A' advertise data
 //        'S' u16 source port, u32 destination ip, u16 destination port, datagram     'L' u8 locked
+//        'J' u32 ip, u16 port, UserConfig (0x30) + SecurityConfig (0x44): joins the first room found there (gate join)
 //   out  'R' u16 UDP port, u32 virtual ip: the room is open      'N' NetworkInfo: the players changed
 //        'D' u32 source ip, u16 source port, u32 destination ip, u16 destination port, datagram      'T' text
 // gate scan <ip> <port> prints the NetworkInfo of the rooms there, in hex.
@@ -67,8 +68,20 @@ static void on_data(void *ctx, uint32_t si, uint16_t sp, uint32_t di, uint16_t d
     st32(h, si), st16(h + 4, sp), st32(h + 6, di), st16(h + 10, dp);
     put('D', h, 12, p, n);
 }
+static NetAddr g_to;
+static uint8_t g_user[LDN_USER_CONFIG + LDN_SECURITY_CONFIG];
+static int g_in;
 static void on_change(void *ctx) {
     (void)ctx;
+    if (g_s && g_to.ip) {
+        if (net_session_state(g_s) == NET_GONE) exit(0);
+        if (!g_in) {
+            uint8_t h[6];
+            g_in = 1, st16(h, net_session_port(g_s)), st32(h + 2, net_session_vip(g_s));
+            put('N', "", 0, net_session_info(g_s), LDN_NETWORK_INFO), put('R', "", 0, h, 6);
+            return;
+        }
+    }
     if (g_s && !g_text) put('N', "", 0, net_session_info(g_s), LDN_NETWORK_INFO);
 }
 
@@ -85,8 +98,21 @@ static void command(int kind, const uint8_t *b, int n) {
         net_session_info_changed(g_s);
     } else if (kind == 'S' && n >= 8)
         net_session_send(g_s, ld16(b), ld32(b + 2), ld16(b + 6), b + 8, n - 8);
+    else if (kind == 'J' && n == 6 + (int)sizeof g_user)
+        g_to = (NetAddr){ld32(b), ld16(b + 4)}, memcpy(g_user, b + 6, sizeof g_user);
     else if (kind == 'L' && n == 1)
         net_session_lock(g_s, b[0]);
+}
+
+// Looks for a room at g_to, then joins it
+static void seek(void) {
+    static uint64_t next;
+    const NetFound *f;
+    if (!g_to.ip || g_in || net_session_state(g_s) == NET_JOINING || now_ms() < next) return;
+    next = now_ms() + 500;
+    if (net_session_found(g_s, &f) > 0)
+        net_session_join(g_s, f->addr, 0, f->info + NI_SESSION_ID, g_user, ld16(ni_node_c(f->info, 0) + NODE_LCV), g_user + LDN_USER_CONFIG);
+    else net_session_scan(g_s, &g_to, 1);
 }
 
 static void reader(void) {
@@ -108,7 +134,7 @@ static void *reader_main(void *a) { (void)a, reader(); return NULL; }
 int main(int argc, char **argv) {
     const char *sha = getenv("MKW_MAIN_SHA256"), *runtime = getenv("MKW_RUNTIME"), *version = getenv("MKW_GAME_VERSION");
     if (argc < 3 || !sha || !runtime || !version) {
-        fputs("usage: gate host <port> | gate scan <ip> <port>, with MKW_MAIN_SHA256, MKW_RUNTIME and MKW_GAME_VERSION\n", stderr);
+        fputs("usage: gate host <port> | gate join 0 | gate scan <ip> <port>, with MKW_MAIN_SHA256, MKW_RUNTIME and MKW_GAME_VERSION\n", stderr);
         return 2;
     }
     int scan = !strcmp(argv[1], "scan");
@@ -138,6 +164,6 @@ int main(int argc, char **argv) {
 #endif
     for (;;) {
         net_udp_wait(net_session_fd(g_s), 5);
-        lock(), net_session_poll(g_s), unlock();
+        lock(), net_session_poll(g_s), seek(), unlock();
     }
 }

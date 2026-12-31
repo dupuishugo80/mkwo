@@ -12,19 +12,25 @@ export interface Datagram {
 }
 
 // The room itself (server/gate/gate.c): who is in it, and the game's datagrams.
-export class Gate extends EventEmitter<{ open: [ip: number, port: number]; players: [ips: number[]]; data: [Datagram]; text: [string]; exit: [] }> {
+export class Gate extends EventEmitter<{ open: [ip: number, port: number]; players: [ips: number[]]; info: [Buffer]; data: [Datagram]; text: [string]; exit: [] }> {
   #child: ChildProcess;
   #rest = Buffer.alloc(0);
 
-  constructor(program: string, port: number, env: Record<string, string>) {
+  constructor(program: string, port: number, env: Record<string, string>, mode: "host" | "join" = "host") {
     super();
-    this.#child = spawn(program, ["host", String(port)], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+    this.#child = spawn(program, [mode, String(port)], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
     this.#child.stdout!.on("data", (d: Buffer) => this.#read(d));
     this.#child.on("exit", () => this.emit("exit"));
   }
 
   open(networkInfo: Buffer, security: Buffer) { this.#put("I", networkInfo, security); }
+  join(address: number, port: number, user: Buffer, security: Buffer) {
+    const head = Buffer.alloc(6);
+    head.writeUInt32LE(address, 0), head.writeUInt16LE(port, 4);
+    this.#put("J", head, user, security);
+  }
   close() { this.#child.stdin!.end(); }
+  lock(on: boolean) { this.#put("L", Buffer.from([on ? 1 : 0])); }
 
   send(fromPort: number, to: number, toPort: number, data: Buffer) {
     const head = Buffer.alloc(8);
@@ -51,6 +57,7 @@ export class Gate extends EventEmitter<{ open: [ip: number, port: number]; playe
       else if (kind === "R") this.emit("open", b.readUInt32LE(2), b.readUInt16LE(0));
       else if (kind === "D") this.emit("data", { from: b.readUInt32LE(0), fromPort: b.readUInt16LE(4), to: b.readUInt32LE(6), toPort: b.readUInt16LE(10), data: Buffer.from(b.subarray(12)) });
       else if (kind === "N") {
+        this.emit("info", Buffer.from(b));
         const ips: number[] = [];
         for (let i = 0; i < 8; i++) if (b[NODES + NODE_SIZE * i + 0x0b]) ips.push(b.readUInt32LE(NODES + NODE_SIZE * i));
         this.emit("players", ips.slice(0, b[NODE_COUNT]));

@@ -46,12 +46,12 @@ ol { list-style:none; margin:0; padding:0; font-variant-numeric:tabular-nums; }
 const $ = (id) => document.getElementById(id), css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n);
 const LABEL = { item_box: "touche une boîte", item_received: "reçoit un objet", item_used: "utilise un objet" };
 let race = null, now = 0, playing = false, follow = false, dirty = true, shown = "";
-const name = (k, human) => human ? `Joueur ${k + 1}` : `IA ${k + 1}`;
+const name = (k, human) => human && race?.results.find((r) => r.kart === k)?.player || (human ? `Joueur ${k + 1}` : `IA ${k + 1}`);
 const colour = (k, human) => human ? css(k % 2 ? "--p2" : "--p1") : css("--cpu");
 const time = (ms) => `${(ms / 1000).toFixed(1).replace(".", ",")} s`;
 
 function open(data, live) {
-  race = { id: data.id, karts: new Map(), events: data.events, first: 0, last: data.duration ?? 0, box: [Infinity, Infinity, -Infinity, -Infinity], live };
+  race = { id: data.id, results: data.results ?? [], karts: new Map(), events: data.events, first: 0, last: data.duration ?? 0, box: [Infinity, Infinity, -Infinity, -Infinity], live };
   for (const s of data.samples) add(s);
   follow = live; playing = !live; now = live ? race.last : race.first; dirty = true; shown = "";
 }
@@ -85,11 +85,16 @@ function draw() {
     g.lineWidth = 2; g.strokeStyle = css("--card"); g.stroke();
     if (q.human) { g.fillStyle = css("--ink"); g.font = "600 12px system-ui"; g.fillText(name(q.kart, 1), px(q.p[1]) + 11, pz(q.p[2]) + 4 + (q.kart % 2 ? 12 : -6)); }
   }
-  $("rank").replaceChildren(...list.sort((a, b) => a.p[3] - b.p[3] || a.kart - b.kart).map((q) => {
+  const over = race.results.length && now >= race.results.at(-1).time;
+  $("rank").replaceChildren(...(over ? race.results.map((q) => {
     const li = document.createElement("li"), n = document.createElement("b"), d = document.createElement("span"), s = document.createElement("span");
-    n.textContent = q.p[3]; d.className = "dot"; d.style.background = colour(q.kart, q.human); s.textContent = name(q.kart, q.human); if (q.human) s.className = "human";
+    n.textContent = q.place; d.className = "dot"; d.style.background = colour(q.kart, 1); s.className = "human"; s.textContent = `${q.player}, ${time(q.time)}`;
     li.append(n, d, s); return li;
-  }));
+  }) : list.sort((a, b) => a.p[3] - b.p[3] || a.kart - b.kart).map((q) => {
+    const li = document.createElement("li"), n = document.createElement("b"), d = document.createElement("span"), s = document.createElement("span");
+    n.textContent = q.p[3] ?? "–"; d.className = "dot"; d.style.background = colour(q.kart, q.human); s.textContent = name(q.kart, q.human); if (q.human) s.className = "human";
+    li.append(n, d, s); return li;
+  })));
   const seen = race.events.filter((e) => e.t <= now && (LABEL[e.name] || $("all").checked)), key = `${race.id}:${seen.length}:${$("all").checked}`;
   if (key !== shown) {
     shown = key;
@@ -116,8 +121,8 @@ async function list() {
   $("status").textContent = live.length ? "Une course est en direct." : races.length ? "Aucune course en direct. Choisis une course à revoir." : "Aucune course pour l’instant. La prochaine s’affichera ici toute seule.";
   $("races").replaceChildren(...races.map((r) => {
     const b = document.createElement("button"), s = document.createElement("small"), on = live.includes(r.id);
-    b.textContent = `Course ${r.id}`; b.setAttribute("aria-current", race?.id === r.id);
-    s.textContent = `${new Date(r.startedAt).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })} · ${on ? "en direct" : time(r.duration ?? 0)}`;
+    b.textContent = r.course ?? `Course ${r.id}`; b.setAttribute("aria-current", race?.id === r.id);
+    s.textContent = `${new Date(r.startedAt).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })} · ${on ? "en direct" : r.winner ? `1er ${r.winner}` : time(r.duration ?? 0)}`;
     b.append(s); b.onclick = () => load(r.id, on); return b;
   }));
   return { races, live };

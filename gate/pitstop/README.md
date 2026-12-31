@@ -1,1 +1,1 @@
-Moteur de session de [Pit Stop](https://github.com/exploitizm/mkw-pit-stop), copié sans modification de `runtime/net` au tag `ps5-0.5.0` (commit `e8981af`). Licence MIT, voir `LICENSE`.
+Moteur de session de [Pit Stop](https://github.com/exploitizm/mkw-pit-stop), copié de `runtime/net` au tag `ps5-0.5.0` (commit `e8981af`). Une seule ligne change, dans `route` (`net_session.c`) : le serveur reçoit aussi ce que les joueurs s'envoient entre eux. Licence MIT, voir `LICENSE`.
