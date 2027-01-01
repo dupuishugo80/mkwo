@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readBits, writeBits } from "./courses.ts";
-import { kartStates, moveKart, setPlayers, holdAt, sectionOf } from "./decode.ts";
+import { kartStates, moveKart, asComputer, emptyKart, setPlayers, holdAt, sectionOf } from "./decode.ts";
 
 test("a kart can be moved without touching the rest of the message", () => {
   const data = Buffer.alloc(90);
@@ -13,6 +13,20 @@ test("a kart can be moved without touching the rest of the message", () => {
   assert.deepEqual(kartStates(m), [{ kart: 0, human: true, x: 20000, y: 0, z: -500 }]);
   assert.equal(data.toString("hex", 14), after);
 });
+
+test("a kart is handed over to the computer, in both forms of a record and of the message", () => {
+  const body = (b: Buffer, from: number, count: number) => Array.from({ length: count }, (_, i) => readBits(b, from + i, 1)).join("");
+  for (const [from, longer] of [[29, 0], [29, 1], [17, 0], [17, 1]] as const) {
+    const b = Buffer.alloc(90);
+    if (from === 29) writeBits(b, 0, 1, 1), writeBits(b, 1, 11, 500);
+    writeBits(b, from - 16, 16, 1000), writeBits(b, from + 46, 32, 0xdeadbeef), writeBits(b, from + 240, 1, longer), writeBits(b, from + 242, 1, 1);
+    const out = asComputer(b, 1102);
+    assert.deepEqual([readBits(out, 0, 1), readBits(out, 1, 16), readBits(out, 17 + 46, 32)], [0, 1102, 0xdeadbeef]);
+    assert.equal(body(out, 17 + 240, 8), longer ? "11100001" : "11000001");
+  }
+});
+
+test("a kart not on the track yet", () => assert.equal(emptyKart(1102).toString("hex"), "9c0800000080010000000000"));
 
 test("the players of the room are written in the session's object, wherever it is", () => {
   const data = Buffer.alloc(60), m = { protocol: 5, port: 0x65, data };

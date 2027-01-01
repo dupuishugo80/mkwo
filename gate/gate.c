@@ -1,7 +1,7 @@
 // The game's side door: one local wireless room over Pit Stop's session engine (runtime/net, MIT), with no game behind
 // it. The master server drives it over stdin/stdout, each frame: u8 kind, u16 length (little-endian), body.
 //   in   'I' NetworkInfo (0x480) + SecurityConfig (0x44): opens the room      'A' advertise data
-//        'S' u16 source port, u32 destination ip, u16 destination port, datagram     'L' u8 locked
+//        'S' u16 source port, u32 destination ip, u16 destination port, datagram     'L' u8 locked      'K' u32 ip: puts that player out
 //        'J' u32 ip, u16 port, UserConfig (0x30) + SecurityConfig (0x44): joins the first room found there (gate join)
 //   out  'R' u16 UDP port, u32 virtual ip: the room is open      'N' NetworkInfo: the players changed
 //        'D' u32 source ip, u16 source port, u32 destination ip, u16 destination port, datagram      'T' text
@@ -102,6 +102,8 @@ static void command(int kind, const uint8_t *b, int n) {
         g_to = (NetAddr){ld32(b), ld16(b + 4)}, memcpy(g_user, b + 6, sizeof g_user);
     else if (kind == 'L' && n == 1)
         net_session_lock(g_s, b[0]);
+    else if (kind == 'K' && n == 4)
+        net_session_kick(g_s, ld32(b));
 }
 
 // Looks for a room at g_to, then joins it

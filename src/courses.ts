@@ -77,13 +77,19 @@ export function readVote(m: Buffer): { player: number; course: number } | null {
   return kind(m) === VOTING.vote ? { player: readBits(m, AT + 35, 4), course: readBits(m, AT + 47, 32) } : null;
 }
 
-// Puts the session's own courses in a message of the recorded host.
-export function rewrite(m: Buffer, vote: CourseVote): void {
+// The proposals carry the second of the session's clock when the vote should end. In a private room the game shows no
+// countdown all the same, and waits for every vote.
+export const VOTE_SECONDS = 30;
+const DEADLINE_BIT = AT + 171, DEADLINE_BITS = 21;
+
+// Puts the session's own courses in a message of the recorded host. `now`: the session's clock, in seconds.
+export function rewrite(m: Buffer, vote: CourseVote, now: number): void {
   const type = kind(m);
   if (type === VOTING.vote) writeBits(m, AT + 47, 32, vote.echo());
   if (type === VOTING.proposals) {
     const three = vote.propose(), ids = [...three, three[0]!].map((c) => murmur3(c.name));
     ids.forEach((id, i) => writeBits(m, AT + 37 + 34 * i, 32, id));
+    writeBits(m, DEADLINE_BIT, DEADLINE_BITS, Math.floor(now + VOTE_SECONDS));
   } else if (type === VOTING.result) {
     const { player, course } = vote.decide();
     writeBits(m, AT + 35, 4, player), writeBits(m, AT + 42, 32, murmur3(course.name));

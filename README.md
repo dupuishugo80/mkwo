@@ -46,4 +46,4 @@ Testé sur PC le 30/12 avec un jeu invité : vote, course complète, classement 
 
 `HOST_PLAYERS=2` attend deux invités avant de lancer la session (1 par défaut). Testé sur PC le 31/12 avec deux jeux : série complète de trois courses, jusqu'à l'écran final, résultats dans la base.
 
-Limites : jamais plus de deux invités, départ ou retour d'un invité en cours de session non géré, chrono jamais comparé à celui du jeu. Le reste du dialogue (entrée dans la room, chargement, départ) vient encore d'une partie enregistrée (`data/host/session.jsonl`). `HOST_DEBUG=1` ou `2` détaille le journal, `HOST_UNTIL=30` s'arrête avant le lancement.
+Limites : jamais plus de deux invités, un invité parti ne revient qu'entre deux séries, chrono jamais comparé à celui du jeu. Le reste du dialogue (entrée dans la room, chargement, départ) vient encore d'une partie enregistrée (`data/host/session.jsonl`). `HOST_DEBUG=1` ou `2` détaille le journal, `HOST_UNTIL=30` s'arrête avant le lancement.

@@ -1,9 +1,10 @@
 import { writeBits } from "./courses.ts";
+import { hex } from "./link.ts";
 import type { ObjectState } from "./objects.ts";
 
 // The recorded host knows one guest, number 1. What it says of the players is rewritten here for those really there.
 export const HOST_KART = 1000, PLAYER_OBJECT = 100;
-const CPU_KART = 1100;
+export const CPU_KART = 1100;
 
 // The messages that name a session's players, one bit each: [stream, start of the message, bits of the masks].
 const PLAYER_MASKS: [string, string, number[]][] = [
@@ -29,4 +30,14 @@ export function objectsOf(objects: ObjectState[], guests: number[], karts = gues
     const about = o.id === HOST_KART + 1 ? karts : o.id === PLAYER_OBJECT + 1 || o.id === CPU_KART + 1 ? guests : null;
     return about ? about.map((index) => ({ id: o.id - 1 + index, state: o.state })) : [o];
   });
+}
+
+// The recording has one guest, number 1. A message about its kart, as guest number `index` would send it.
+export function asGuest(bytes: string, index: number): string {
+  if (!bytes.startsWith("e9030000")) return bytes;
+  const b = hex(bytes);
+  b.writeUInt32LE(HOST_KART + index, 0);
+  if (b[8] === 0x4b) b[8] = 0x43 | index << 3;
+  else if (bytes.startsWith("ebd3756d", 8)) writeBits(b, 12 * 8 + 3, 4, index + 1);
+  return b.toString("hex");
 }

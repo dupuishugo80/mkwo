@@ -41,6 +41,7 @@ Lire aussi : `STATUS.md` (où on en est, protocole, bugs réglés, suite) avant 
 | `src/pia.ts` | Chiffrement et découpage des paquets du jeu |
 | `src/reliable.ts` | Flux fiables numérotés (`8:100`, `8:101`, `11:100`) |
 | `src/roster.ts`, `objects.ts`, `link.ts` | Liste des participants, barrière de création des objets, calculs communs |
+| `src/departure.ts`, `standin.ts` | Départ d'un joueur : accord entre ceux qui restent, puis kart repris par l'ordinateur |
 | `src/players.ts` | Ce que l'enregistrement dit du joueur 1, réécrit pour les joueurs présents |
 | `src/courses.ts`, `rules.ts` | Circuits, vote, règles |
 | `src/decode.ts` | Karts et événements, masque des joueurs présents |
@@ -55,7 +56,7 @@ Lire aussi : `STATUS.md` (où on en est, protocole, bugs réglés, suite) avant 
 Commandes pour Git Bash, depuis `E:\src\mkwo`.
 
 ```sh
-npm test                    # 25 tests au 31/12/2026
+npm test                    # 35 tests au 01/01/2027
 HOST_PLAYERS=2 HOST_DEBUG=1 node src/host.ts > data/host.log 2>&1     # room sans jeu, UDP 11460
 npm start                   # site http://127.0.0.1:11480, flux 127.0.0.1:11470
 
@@ -64,7 +65,9 @@ bash gate/build.sh /e/src/ps5/mkw-ranked/mkw-pit-stop/build/win/llvm-mingw/bin/x
 bash gate/build.sh          # sous Linux
 ```
 
-Variables de `host.ts` : `HOST_PLAYERS` (invités attendus, 1), `HOST_RULES` (JSON, voir README), `HOST_DEBUG` (1 ou 2), `HOST_UNTIL` (seconde du script où s'arrêter), `HOST_SCRIPT`, `MKW_GATE`, `MASTER_DB`.
+Variables de `host.ts` : `HOST_PLAYERS` (invités attendus, 1), `HOST_RULES` (JSON, voir README), `HOST_DEBUG` (1 ou 2), `HOST_UNTIL` (seconde du script où s'arrêter), `HOST_SCRIPT`, `MKW_GATE`, `MASTER_DB`, `HOST_IDLE` (90 s : inactif exclu avant une série), `HOST_VOTE` (90 s : exclu s'il ne vote pas), `HOST_STUCK` (120 s : exclu s'il bloque une autre étape), `HOST_REOPEN` (15 s : room ouverte entre deux séries), `HOST_RETURN` (45 s de plus s'il manque un joueur). Pour les tests seulement : `HOST_SERIES` (longueur d'une série), `HOST_SHORT_RACE` (termine la course après n secondes).
+
+Variables de `bot.ts` : `BOT_NAME`, `BOT_IDLE=1` (ne choisit rien), `BOT_NOVOTE=1` (ne vote pas), `BOT_QUIT` et `BOT_LEAVE` (part après n secondes dans la room, ou dans la course 1 ; `BOT_LEAVE=vote` ou `load` : pendant le vote ou le chargement), `BOT_FINISH` (durée de sa course), `BOT_ASTRAY=1` (reste sur le circuit enregistré au lieu de suivre l'autre joueur), `BOT_LEAVE_RACE` (course où il part, 1), `BOT_VANISH=1` (coupé net, sans prévenir), `BOT_LOOK=cc41626f0c5d9a7b1815` (autre personnage : à utiliser pour tout test de départ), `BOT_DEBUG=1` (écrit tout le dialogue).
 
 ## Autour du dépôt : `E:\src\ps5\mkw-ranked\` (non versionné)
 
@@ -134,6 +137,15 @@ Dans `/e/src/ps5/mkw-ranked/analyse`. Chaque jeu prend 9 à 10 Go : deux au maxi
 | `node pad.mjs "press A 200" "wait 1000" "shot nom"` | Manette et capture d'écran ; `PILOT_PORT=11490` (jeu 1) ou `11491` (jeu 2) |
 | `SHOTS=14 bash rank.sh nom` | Un jeu dans une room à part (port 11560, base et journal séparés), **sans gêner celle de Hugo** ; images de la place affichée dans `ui/nom.jpg`. Le kart du labo avance tout seul : `FIRST= WAIT=8 DRIVE="press B 4500"` le freine dès le départ |
 | `CTL=1 LAB_MODS= bash solo.sh` | Un jeu **sans aucun plugin**, piloté par `MKW_CTL` (canal de commande de l'émulateur). `CTL=1` marche aussi avec `pad.mjs` |
+| `bash salon.sh` | Un jeu et un bot dans la room à part ; le bot part avant toute course, un autre prend sa place (1 min 45) |
+| `HOST_SHORT_RACE=60 bash depart.sh` | Le même, mais le bot part en pleine course et revient à la réouverture (6 min). Sortie dans `ui/d<n>.jpg` |
+| `BOT_NOVOTE=1 HOST_VOTE=20 HOST_SHORT_RACE=30 BOT_FINISH=25 LEAVE=9999 TOURS=30 bash depart.sh` | Le bot est exclu parce qu'il ne vote pas (5 min). `LEAVE=vote` ou `load` : il part de lui-même. Raccourci : course de 30 s |
+| `bash entieres.sh` | Série de trois courses raccourcies puis première course de la suivante, un jeu et un bot (12 min). `LEAVE1=12` : le bot part et revient. `ONE_BOT=1` avec `depart2.sh` : pas de second bot à la réouverture |
+| `bash suite.sh` | Départ au chargement, série de deux courses sans retour, puis départ en course sans raccourci (environ 20 min). Journaux et images dans `data/lab/suite-*` |
+| `LEAVE=vote bash vraicourse.sh` | Un vrai jeu héberge deux bots **jusqu'en course**, l'un part au vote. Journal `data/lab/vrai-1.log` |
+| `bash sansvote.sh` | Un jeu seul qui ne vote pas à la deuxième course (5 min), images `ui/v<n>.jpg` |
+| `bash vraihote.sh` | **Un vrai jeu héberge deux bots, l'un part** : montre ce que dit un vrai hôte (1 min 30), dans `data/lab/vrai-<n>.log`. `vrairetour.sh` : un troisième bot prend sa place. À utiliser dès qu'un message de l'hôte est inconnu |
+| `fin.ps1` (outil PowerShell) | Ferme ces quatre essais, et rien d'autre |
 | `powershell -File guard.ps1` | Surveille la mémoire 58 min : la libère sous 3,5 Go, ferme les jeux de test sous 1,2 Go. À lancer avant un test |
 
 - Le premier diagnostic est `data/host.log` : `grep -E 'waiting|votes|starts|finished|left|no answer'`. `waiting at … for …` donne le message que l'hôte attend, et de qui.

@@ -30,7 +30,11 @@ export class Gate extends EventEmitter<{ open: [ip: number, port: number]; playe
     this.#put("J", head, user, security);
   }
   close() { this.#child.stdin!.end(); }
+  // Leaves without a word, like a game that is killed.
+  vanish() { this.#child.kill("SIGKILL"); }
   lock(on: boolean) { this.#put("L", Buffer.from([on ? 1 : 0])); }
+
+  kick(ip: number) { const b = Buffer.alloc(4); b.writeUInt32LE(ip); this.#put("K", b); }
 
   send(fromPort: number, to: number, toPort: number, data: Buffer) {
     const head = Buffer.alloc(8);

@@ -24,17 +24,17 @@ test("bits", () => {
 test("the same choices give the recorded messages", () => {
   const vote = new CourseVote(courses, inOrder), m = hex(PROPOSALS);
   m.fill(0, 22, 38);
-  rewrite(m, vote);
+  rewrite(m, vote, 0);
   assert.equal(m.subarray(0, 38).toString("hex"), PROPOSALS.slice(0, 76));
   assert.deepEqual(readVote(hex(VOTE)), { player: 2, course: 0xd800e337 });
   vote.vote(2, 0xd800e337);
   const r = hex(RESULT);
   r[21] = 0;
-  rewrite(r, vote);
+  rewrite(r, vote, 0);
   assert.equal(r.toString("hex"), RESULT);
   for (const s of ["000015002e001800005c1b00009d3dc6f302000000b81907c0164280c740050000", "0000300030001600005c1b00006f829a2e02000000b81907c006000c000000"]) {
     const n = hex(s);
-    writeBits(n, 17 * 8 + 35, 32, 0), rewrite(n, vote);
+    writeBits(n, 17 * 8 + 35, 32, 0), rewrite(n, vote, 0);
     assert.equal(n.toString("hex"), s);
   }
 });
@@ -43,7 +43,7 @@ test("the host repeats a vote that does not count, the next trips leave from the
   const vote = new CourseVote(courses, inOrder);
   vote.propose(), vote.vote(2, 0x6a577e61);
   const own = hex("00000e000e001200005c1b0000d249a2be02000000088030bf2b35");
-  rewrite(own, vote);
+  rewrite(own, vote, 0);
   assert.deepEqual(readVote(own), { player: 1, course: 0x6a577e61 });
   assert.equal(vote.votes.size, 1);
   assert.equal(vote.decide().player, 2);
@@ -62,5 +62,14 @@ test("a vote for the random choice, or none, gives the course the players are sh
     const vote = new CourseVote(courses, last), proposed = vote.propose()[0];
     for (const [player, course] of votes) vote.vote(player, course);
     assert.equal(vote.decide().course, proposed);
+  }
+});
+
+test("the vote ends 30 seconds after it opens, on the session's clock", () => {
+  for (const [recorded, clock] of [["0000040006002000005c1b000085f2a59202000000e0661c009b30bf2b3522fc910cb91907c01e0500", 133.76], ["00005f005f002000005c1b000085f2a59202000000e0ec47f19d104f317290925bc208f11423d71200", 572.88]] as const) {
+    const m = Buffer.from(recorded, "hex"), ends = readBits(m, 307, 21);
+    assert.equal(ends, Math.floor(clock + 30));
+    rewrite(m, new CourseVote(courses), clock);
+    assert.equal(readBits(m, 307, 21), ends);
   }
 });

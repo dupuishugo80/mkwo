@@ -2,7 +2,7 @@ import { randomBytes, randomInt } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { decrypt, encrypt, sessionKey, splitMessages, type Message, type Outgoing } from "./pia.ts";
-import { gameEvent, kartStates, moveKart, holdAt, sectionOf, setPlayers, EVENT_NAMES, type KartState } from "./decode.ts";
+import { gameEvent, kartStates, moveKart, holdAt, asComputer, emptyKart, sectionOf, setPlayers, EVENT_NAMES, type KartState } from "./decode.ts";
 import { Gate } from "./gate.ts";
 import { constantId, hex, sessionNumber, u16, u32, u64, zeros } from "./link.ts";
 import { Store } from "./store.ts";
@@ -10,9 +10,11 @@ import { CourseVote, readVote, rewrite, VOTING, writeBits, type Course } from ".
 import { readObjects, writeObjects, type ObjectState } from "./objects.ts";
 import { DEFAULT_RULES, isRules, writeRules, type Rules } from "./rules.ts";
 import { Recorder } from "./recorder.ts";
+import { AGREED, confirmLeft, DEPARTURE, departure, LEFT, NONE, RELAYED, relayed } from "./departure.ts";
+import { driver, follow, LOADED, LOADING, lookOf, ONE_LESS, vehicle } from "./standin.ts";
 import { ReliableStream } from "./reliable.ts";
-import { HOST_KART, maskPlayers, objectsOf, PLAYER_OBJECT } from "./players.ts";
-import { readRoster, writeRoster } from "./roster.ts";
+import { asGuest, CPU_KART, HOST_KART, maskPlayers, objectsOf, PLAYER_OBJECT } from "./players.ts";
+import { everyone, readRoster, writeRoster } from "./roster.ts";
 
 // A room without a game: node src/host.ts [port]. The room's constants come from files taken from the owner's own copy
 // of the game (data/host: network-info.bin, security.bin, fixed-key.bin), never from this repository.
@@ -37,6 +39,12 @@ const SERIES_OVER = 443, SERIES = [3, 4, 8, 32], DEFAULT_SERIES = 3;
 const CLOCK_BITS = 17n, CLOCK_LOOP = 100000;
 // Every kart leaves the formation in the course's first section. The host's own is held at its start, so behind everyone.
 const FORMATION_MS = 5000;
+// A player is put out who keeps the others waiting that long: before the start, then in the script's waits. After a
+// series, the room is open to newcomers for REOPEN_MS, and RETURN_MS more while a player is missing.
+const seconds = (name: string, value: number) => Number(process.env[name] ?? value) * 1000;
+const IDLE_MS = seconds("HOST_IDLE", 90), STUCK_MS = seconds("HOST_STUCK", 120), VOTE_MS = seconds("HOST_VOTE", 90), REOPEN_MS = seconds("HOST_REOPEN", 15), RETURN_MS = seconds("HOST_RETURN", 45);
+// For tests: ends every race after that many seconds.
+const SHORT_RACE_MS = seconds("HOST_SHORT_RACE", Infinity);
 const COUNTDOWN_MS = 9767; // from `go` to the zero of the race's timer
 
 
@@ -45,14 +53,6 @@ const NOWHERE: [number, number, number] = [20000, 0, 20000];
 const GRID = "5c1b00002e6d20b31145fe96", ITEM_IDS = "afbe007f", KART_KEEPALIVE_MS = 100;
 const KINDS: [number, number][] = [[5, 101], [8, 100], [8, 101], [11, 100]];
 const isGuestKart = (id: number) => id > HOST_KART && id < HOST_KART + 8;
-
-// The recording has one guest, number 1. A message about its kart, as guest number `index` would send it.
-function asGuest(bytes: string, index: number): string {
-  if (!bytes.startsWith("e9030000")) return bytes;
-  const b = hex(bytes);
-  b.writeUInt32LE(HOST_KART + index, 0), b[8] = 0x43 | index << 3;
-  return b.toString("hex");
-}
 
 interface Lane { counters: Map<string, number>; group: { recorded: number; first: number } }
 
@@ -64,7 +64,9 @@ interface Station extends Lane {
   index: number;
   version: number;
   repeated: number;
+  lists: number;
   entry: number;
+  fresh: boolean;
   spawns: number;
   variableId: number;
   name: Buffer;
@@ -77,18 +79,20 @@ interface Station extends Lane {
   joinedAt: number;
   rosterAgreed: boolean;
   lastRoster: string;
-  got: Map<string, { openings: number; opened: boolean; messages: number }>;
+  got: Map<string, { openings: number; opened: boolean; messages: number; last: number; message?: Buffer }>;
+  gone: Map<string, { id: number; last: number; first: number; since: number; agreed: boolean }[]>;
   sent: Map<string, number>;
 }
 
 const station = (ip: number, index: number): Station => ({
-  ip, index, version: 0, repeated: 0, entry: 0, spawns: 0, variableId: 0, name: zeros(0), sequence: 0, multicast: 0, announced: false, joined: false, joinedAt: 0, rosterAgreed: false, lastRoster: "",
-  intro: new Map(), got: new Map(), sent: new Map(), counters: new Map(), group: { recorded: -1, first: 0 }, passed: new Set(), karts: new Map(), kartsAt: 0,
+  ip, index, version: 0, repeated: 0, lists: 0, entry: 0, fresh: true, spawns: 0, variableId: 0, name: zeros(0), sequence: 0, multicast: 0, announced: false, joined: false, joinedAt: 0, rosterAgreed: false, lastRoster: "",
+  intro: new Map(), gone: new Map(), got: new Map(), sent: new Map(), counters: new Map(), group: { recorded: -1, first: 0 }, passed: new Set(), karts: new Map(), kartsAt: 0,
   streams: index ? KINDS.slice(1).map(([protocol, port]) => new ReliableStream(protocol, port, 0, index)) : [],
 });
 
 // What all the players share: where the session is in the script, and the race.
-const session = () => ({ started: false, time: 0, tickAt: 0, waiting: -1, waitingSince: 0, races: 0, goAt: 0, section: undefined as number | undefined, script: new Map<string, Line[]>(), finishes: new Map<number, number>(), order: [] as number[], kartAt: 0 });
+const GONE_LIMIT_MS = 60_000;
+const session = () => ({ started: false, time: 0, tickAt: 0, waiting: -1, waitingSince: 0, lateSince: 0, openUntil: 0, races: 0, goAt: 0, section: undefined as number | undefined, script: new Map<string, Line[]>(), finishes: new Map<number, number>(), order: [] as number[], running: false, departed: new Set<number>(), absent: new Set<number>(), looks: new Map<number, Buffer>(), kartAt: 0 });
 
 export class Host {
   #key: Buffer;
@@ -99,12 +103,14 @@ export class Host {
   #room = session();
   #wanted: number;
   #hostKart: Line | undefined;
-  #rosterVersion = 1;
   // Changes of the mesh (a player in, a player out), of the address list, and the last version all players repeated.
   #version = 0;
   #addresses = 1;
   #agreed = 0;
   #entries = 0;
+  #before = 0;
+  #leaving = false;
+  #someoneLeft = false;
   #gate: Gate;
   #start = process.hrtime.bigint();
   #log: (s: string) => void;
@@ -137,8 +143,13 @@ export class Host {
     gate.on("data", (d) => this.#data(d.from, d.to, d.data));
     gate.on("text", (t) => log(`gate: ${t}`));
     gate.open(info, security);
-    setInterval(() => { for (const s of this.#stations.values()) if (!s.announced) this.#announce(s); }, 500);
+    setInterval(() => {
+      for (const s of this.#stations.values()) if (!s.announced) this.#announce(s);
+      const late = this.#guests().filter((s) => s.repeated !== this.#version);
+      if (late.length) this.#sendPlayers(this.#before, late);
+    }, 500);
     setInterval(() => { for (const s of this.#stations.values()) if (s.joined) this.#ping(s, process.hrtime.bigint()); }, 300);
+    setInterval(() => this.#sayGone(), 1000);
     setInterval(() => this.#tick(), 5);
   }
 
@@ -153,8 +164,14 @@ export class Host {
       this.#stations.delete(ip);
       this.#log(`player ${s.index} left`);
       this.#newAddresses();
-      if (s.joinedAt) this.#version++;
-      if (this.#stations.size) this.#sendPlayers(this.#version - 1), this.#newRoster();
+      if (s.joinedAt) this.#version++, this.#leaving = this.#someoneLeft = true;
+      if (this.#stations.size) {
+        this.#newList(this.#version - 1), this.#newRoster();
+        if (s.joinedAt && this.#room.started) this.#room.departed.add(s.index);
+        if (s.joinedAt) this.#farewell(s);
+        if (s.joinedAt && this.#room.running) this.#standIn(s.index, this.#guests());
+        else if (s.joinedAt && this.#room.started) this.#announceKart(s.index);
+      }
       else this.#recorder?.end(), this.#room = session(), this.#hostKart = undefined, this.#gate.lock(false), this.#log("the room is empty");
     }
   }
@@ -202,11 +219,7 @@ export class Host {
     const now = performance.now(), guests = this.#guests(), room = this.#room, start = this.#script.skips[0]![0];
     const packets = new Map<Station, Outgoing[]>(guests.map((s) => [s, []]));
     for (const s of guests) this.#play(s.intro, (now - s.joinedAt) / 1000, [s], packets);
-    if (!room.started && guests.length >= this.#wanted && guests.every((s) => s.rosterAgreed && s.spawns >= SPAWNS_TO_DRIVE && now - s.joinedAt > start * 1000 && [...s.intro.values()].every((l) => !l.length))) {
-      Object.assign(room, { started: true, time: start, tickAt: now, script: this.#lines(start) });
-      this.#gate.lock(true);
-      this.#log(`session starts with ${guests.map((s) => `${s.index} "${s.name}"`).join(", ")}`);
-    }
+    if (!room.started) this.#gather(now, start, packets);
     if (room.started) this.#advance(now, guests), this.#play(room.script, room.time, guests, packets);
     if (this.#hostKart && now - room.kartAt > KART_KEEPALIVE_MS) this.#sendKart(this.#hostKart, guests.filter((s) => s.joined), packets);
     for (const [s, out] of packets) {
@@ -219,14 +232,42 @@ export class Host {
     }
   }
 
+  // Before a series: starts it once everyone in the room is ready.
+  #gather(now: number, start: number, packets: Map<Station, Outgoing[]>) {
+    const room = this.#room, all = [...this.#stations.values()], rules = this.#script.skips[1]![1];
+    const late = all.filter((s) => !(s.joinedAt && s.rosterAgreed && s.spawns >= SPAWNS_TO_DRIVE && now - s.joinedAt > start * 1000 && [...s.intro.values()].every((l) => !l.length)));
+    if (!all.length || !room.races && all.length < this.#wanted || late.length === all.length) { room.lateSince = 0; return; }
+    if (late.length) {
+      room.lateSince ||= now;
+      if (now - room.lateSince > IDLE_MS) this.#putOut(late), room.lateSince = 0;
+      return;
+    }
+    if (now < room.openUntil + (all.length < this.#wanted ? RETURN_MS : 0)) return;
+    if (room.races) for (const s of all.filter((x) => x.fresh)) this.#play(this.#lines(start, rules), rules, [s], packets);
+    else room.time = start, room.script = this.#lines(start);
+    Object.assign(room, { started: true, tickAt: now, lateSince: 0 });
+    for (const s of all) s.fresh = false;
+    this.#gate.lock(true);
+    this.#log(`session starts with ${all.map((s) => `${s.index} "${s.name}"`).join(", ")}`);
+  }
+
+  #putOut(players: Station[]) {
+    for (const s of players) this.#log(`player ${s.index} keeps the others waiting: put out`), this.#gate.kick(s.ip);
+  }
+
   // The script's time follows ours, except at a milestone: there it waits for every player.
   #advance(now: number, guests: Station[]) {
+    if (this.#room.goAt && now - this.#room.goAt > SHORT_RACE_MS && !this.#room.finishes.size) this.#room.finishes.set(guests[0]!.index, now);
     const { milestones, skips, finish, go, again } = this.#script, room = this.#room, before = room.time;
     const finishing = milestones.findIndex(([, bytes]) => bytes === FINISHED), first = Math.min(...room.finishes.values());
-    const wanted = this.#script.rules.races, series = SERIES.includes(wanted) ? wanted : DEFAULT_SERIES;
+    const wanted = this.#script.rules.races, series = Number(process.env.HOST_SERIES) || (SERIES.includes(wanted) ? wanted : DEFAULT_SERIES);
     if (before >= again) this.#goTo(go);
-    else if (before >= SERIES_OVER && before < again && room.races % series === 0) this.#log("series over, new rules"), this.#goTo(skips[1]![1]);
-    else if (before > go && before < finish && room.finishes.size && (guests.every((s) => s.passed.has(finishing)) || now - first > FINISH_WAIT_MS)) this.#goTo(finish);
+    else if (before >= SERIES_OVER && before < again && room.races % series === 0) {
+      this.#log("series over, the room is open"), this.#goTo(skips[1]![1]);
+      room.departed.clear(), room.started = false, room.openUntil = now + REOPEN_MS;
+      this.#gate.lock(false);
+    }
+    else if (before > go && before < finish && room.finishes.size && (guests.every((s) => s.passed.has(finishing)) || now - first > (SHORT_RACE_MS < Infinity ? 0 : FINISH_WAIT_MS))) this.#goTo(finish);
     else {
       room.time += (now - room.tickAt) / 1000;
       for (const [from, to] of skips) if (room.time > from && room.time < to) room.time = to;
@@ -236,16 +277,18 @@ export class Host {
         const late = guests.filter((s) => !s.passed.has(next));
         if (room.waiting !== next) room.waiting = next, room.waitingSince = now, this.#log(`waiting at ${wait[0]} for ${wait[1]} from ${late.map((s) => s.index)}`);
         room.time = wait[0];
-        if (wait[3] && now - room.waitingSince > wait[3] * 1000) late.forEach((s) => s.passed.add(next)), this.#log("no answer, going on");
+        // The game waits for every vote, and freezes if a result comes before its own: who does not vote must leave.
+        const limit = wait[1] === FINISHED ? Infinity : wait[1] === VOTING.vote ? VOTE_MS : STUCK_MS;
+        if (now - room.waitingSince > limit) this.#putOut(late), room.waitingSince = now;
       }
     }
     room.tickAt = now;
   }
 
   #play(script: Map<string, Line[]>, time: number, to: Station[], packets: Map<Station, Outgoing[]>) {
-    const { skips } = this.#script;
+    const { skips, again } = this.#script;
     for (const [name, lines] of script) while (lines.length && lines[0]!.t <= time) {
-      const line = lines[0]!, skipped = line.t > this.#until || skips.some(([from, end]) => line.t > from && line.t < end);
+      const line = lines[0]!, skipped = line.t >= again || line.t > this.#until || skips.some(([from, end]) => line.t > from && line.t < end);
       if (!skipped && line.protocol !== 5 && !to.every((s) => this.#ready(s, name, line))) break;
       lines.shift();
       if (skipped) continue;
@@ -260,7 +303,9 @@ export class Host {
     const m = { protocol: 5, port: 0x65, data };
     this.#setClock(line, data), moveKart(m, HOST_KART, NOWHERE), setPlayers(m, this.#playerMask());
     if (this.#room.section !== undefined) holdAt(m, HOST_KART, this.#room.section);
-    for (const s of to) packets.get(s)!.push({ protocol: line.protocol, port: line.port, data });
+    // The kart of a player who left mid-race is the computer's, so ours to run: it waits beside our own.
+    const absent = [...this.#room.absent].map((index) => asComputer(data, CPU_KART + index));
+    for (const s of to) for (const b of [data, ...absent]) packets.get(s)!.push({ protocol: line.protocol, port: line.port, data: b });
   }
 
   #sendLine(name: string, line: Line, to: Station[]) {
@@ -269,26 +314,56 @@ export class Host {
     if (line.t === this.#script.go) this.#startRace(now);
     if (name === "11:100" && isRules(data)) writeRules(data, this.#script.rules), this.#log(`rules ${JSON.stringify(this.#script.rules)}`);
     if (name === "8:100") {
-      rewrite(data, this.#vote);
+      rewrite(data, this.#vote, this.#clockMs() / 1000);
       if (line.data.includes(VOTING.proposals)) this.#log(`proposed: ${this.#vote.proposals.map((c) => c.name).join(", ")}`);
       if (line.data.includes(VOTING.result)) this.#log(`votes ${JSON.stringify([...this.#vote.votes])}, chosen: ${this.#vote.chosen!.name}`);
     }
+    // The section held in the last race means nothing on this course.
+    if (line.data === LOADING) room.running = true, room.section = undefined, room.goAt = 0;
+    if (line.data === LOADING) for (const index of room.departed) room.looks.delete(index), this.#standIn(index, to);
+    if (line.data.includes(LOADED)) for (const index of room.absent) for (const s of to) this.#stream(s, "11:100").push(vehicle(CPU_KART + index, room.looks.get(index)));
     const over = line.data.indexOf(RACE_OVER);
+    if (over > 0) room.running = false;
     if (over > 0) this.#recorder?.end(), data.writeUIntLE(Math.round(Math.min(...room.finishes.values()) - room.goAt - COUNTDOWN_MS) * 8, over / 2 + RACE_OVER.length / 2, 3);
     for (const s of to) s.sent.set(name, (s.sent.get(name) ?? 0) + 1);
     // What is said about a player who enters is said to those already there too.
     const opening = line.protocol === 8 && data[0] !== 0, entering = line.t < this.#script.skips[0]![0];
     const others = entering && !opening ? this.#guests().filter((s) => !to.includes(s) && s.got.get(name)?.opened) : [];
+    // The recorded host takes the computer's karts away after the race: those of the players who left go with them.
+    const retiring = name === "8:101" && readObjects(data).some((o) => o.id === CPU_KART + 1 && o.state === 0);
+    const retired = retiring ? [...room.absent].map((index) => ({ id: CPU_KART + index, state: 0 })) : [];
+    if (retiring) room.absent.clear();
     for (const s of [...to, ...others]) {
       const objects = readObjects(data);
-      if (name === "8:101" && objects.length) this.#sendObjects(s, objectsOf(objects.filter((o) => o.state !== 2), to.map((x) => x.index), (to.includes(s) ? this.#guests() : to).map((x) => x.index)));
-      else for (const copy of this.#copies(name, data, to)) s.streams.find((x) => name === `${x.protocol}:${x.port}`)!.push(this.#adapt(s, name, copy));
+      if (name === "8:101" && objects.length) this.#sendObjects(s, objectsOf(objects.filter((o) => o.state !== 2), to.map((x) => x.index), (to.includes(s) ? this.#guests() : to).map((x) => x.index)).concat(retired));
+      else for (const copy of [...[...room.departed].map((i) => driver(name, data, i)), ...this.#copies(name, data, to), ...[...room.absent].map((i) => follow(name, data, i))]) if (copy) s.streams.find((x) => name === `${x.protocol}:${x.port}`)!.push(this.#adapt(s, name, copy));
+    }
+  }
+
+  // Before the race its kart is only announced, then put away until the loading.
+  #announceKart(index: number) {
+    for (const s of this.#guests()) {
+      this.#stream(s, "11:100").push(ONE_LESS);
+      this.#send(s, [{ protocol: 5, port: 101, data: emptyKart(CPU_KART + index) }], true, true);
+      this.#sendObjects(s, [{ id: CPU_KART + index, state: 1 }]);
+      this.#sendObjects(s, [{ id: CPU_KART + index, state: 0 }]);
+    }
+  }
+
+  // The computer takes the place of a player who left, from the loading to the end of the race.
+  #standIn(index: number, to: Station[]) {
+    this.#room.absent.add(index);
+    const look = this.#room.looks.get(index);
+    for (const s of to) {
+      for (const kart of [HOST_KART + index, CPU_KART + index]) this.#stream(s, "11:100").push(vehicle(kart, look));
+      this.#sendObjects(s, [{ id: HOST_KART + index, state: 0 }, { id: CPU_KART + index, state: 1 }]);
+      this.#stream(s, "11:100").push(vehicle(CPU_KART + index, look));
     }
   }
 
   #startRace(now: number) {
     const room = this.#room, chosen = this.#vote.chosen;
-    room.goAt = now, room.races++, room.finishes.clear(), room.section = undefined;
+    room.goAt = now, room.races++, room.finishes.clear();
     this.#recorder?.start(COUNTDOWN_MS, chosen?.title ?? chosen?.name ?? null);
     this.#log(`race ${room.races} starts: ${chosen?.name}`);
   }
@@ -308,7 +383,8 @@ export class Host {
     if (masked) return [masked];
     if (name === "11:100" && data[0] === 0x9a && data[1] === 8) return this.#guests().map((s) => { const b = Buffer.from(data); b[0] = 0x98 | s.index << 1; return b; });
     if (name !== "8:100" || !text.startsWith(GRID) || !(data[21]! >> 3)) return [Buffer.from(data)];
-    const guests = this.#guests().map((s) => s.index), last = this.#room.order.filter((i) => guests.includes(i));
+    // Who left keeps a place until the series ends: without it, the others never finish loading.
+    const guests = [...new Set([...this.#guests().map((s) => s.index), ...this.#room.departed])].sort((a, b) => a - b), last = this.#room.order.filter((i) => guests.includes(i));
     const grid = [...last, ...guests.filter((i) => !last.includes(i)), 0];
     return (data[21]! >> 3 === 1 ? [0] : guests).map((index) => {
       const b = Buffer.from(data);
@@ -335,7 +411,7 @@ export class Host {
   // A stream of protocol 8 opens with types 2 and 3: ours, theirs, then nothing else before their type 3. The guest may
   // send three or four of them.
   #ready(s: Station, name: string, line: Line) {
-    const got = s.got.get(name) ?? { openings: 0, opened: false, messages: 0 };
+    const got = s.got.get(name) ?? { openings: 0, opened: false, messages: 0, last: NONE };
     if (line.protocol === 8) {
       const type = parseInt(line.data.slice(0, 2), 16), nth = (s.sent.get(name) ?? 0);
       if (type === 2 || type === 3) return nth === 0 || (nth < 3 ? got.openings > 0 : got.opened);
@@ -345,10 +421,52 @@ export class Host {
   }
 
   #count(s: Station, name: string, m: Buffer) {
-    const got = s.got.get(name) ?? { openings: 0, opened: false, messages: 0 };
+    const got = s.got.get(name) ?? { openings: 0, opened: false, messages: 0, last: NONE };
     if (name.startsWith("8:") && (m[0] === 2 || m[0] === 3)) got.openings++, got.opened ||= m[0] === 3;
-    else got.messages++;
+    else if (got.messages++, name.startsWith("8:") && !m[0]) got.last = m.readUInt16BE(3), got.message = Buffer.from(m);
     s.got.set(name, got);
+    const look = name === "11:100" ? lookOf(m) : undefined;
+    if (look) this.#room.looks.set(s.index, look);
+  }
+
+  // Tells those who stay where the messages of the one who left end.
+  #farewell(gone: Station) {
+    for (const s of this.#guests()) {
+      for (const name of ["8:100", "8:101"]) {
+        if (!s.got.get(name)?.opened) continue;
+        const { last, message } = gone.got.get(name) ?? { last: NONE, message: undefined };
+        s.gone.set(name, [...(s.gone.get(name) ?? []), { id: gone.variableId, last, first: s.counters.get(name) ?? 0, since: performance.now(), agreed: false }]);
+        if (message) this.#stream(s, name).push(relayed(message, gone.variableId));
+      }
+      if (s.got.get("8:101")?.opened) this.#sendObjects(s, [PLAYER_OBJECT, HOST_KART].map((id) => ({ id: id + gone.index, state: 0 })));
+    }
+  }
+
+  #stream(s: Station, name: string) { return s.streams.find((x) => name === `${x.protocol}:${x.port}`)!; }
+
+  // Repeated until the player agrees.
+  #sayGone() {
+    const now = performance.now();
+    for (const s of this.#guests()) for (const [name, all] of s.gone) {
+      const left = all.filter((g) => now - g.since < GONE_LIMIT_MS);
+      s.gone.set(name, left);
+      for (const g of left) if (!g.agreed) this.#stream(s, name).push(departure(DEPARTURE, g.first, s.counters.get(name) ?? 0, this.#members(), g.id, g.last));
+    }
+  }
+
+  // What a player says of one who left. It may have had a message that never reached us: the others need it too.
+  #heardOfGone(s: Station, name: string, m: Buffer) {
+    if (m[0] === DEPARTURE || m[0] === AGREED) for (const g of s.gone.get(name) ?? []) {
+      if (m.readUInt16BE(40) !== g.id || m.readUInt16BE(42) !== g.last) continue;
+      if (m[0] === DEPARTURE) this.#stream(s, name).push(departure(AGREED, g.first, s.counters.get(name) ?? 0, this.#members(), g.id, g.last));
+      else if (!g.agreed) g.agreed = true, this.#log(`player ${s.index} ${name}: agrees on the departure of ${g.id.toString(16)}`);
+    }
+    if (m[0] !== RELAYED) return;
+    const id = m.readUInt16BE(7), last = m.readUInt16BE(3);
+    for (const x of this.#guests()) for (const g of x.gone.get(name) ?? []) if (g.id === id && (g.last === NONE || last > g.last)) {
+      g.last = last;
+      if (x !== s) this.#stream(x, name).push(Buffer.from(m));
+    }
   }
 
   #sendObjects(s: Station, objects: ObjectState[]) {
@@ -388,28 +506,32 @@ export class Host {
     return b;
   }
 
-  #sendPlayers(before: number) {
-    const all = [this.#me, ...this.#guests()];
-    const old = all.slice(1).filter((s) => s.version <= before);
-    if (old.length) this.#agreed = Math.min(...old.map((s) => s.repeated));
-    const data = Buffer.concat([hex("05"), u16(before), hex("01000003"), constantId(this.#me.ip), u16(this.#me.variableId), Buffer.from([all.length, 0]), u16(this.#version), u16(this.#agreed), zeros(4), ...all.map((x) => this.#record(x))]);
-    for (const s of all.slice(1)) this.#send(s, [{ protocol: 1, port: 0, data }], true, true);
+  // Once a player has left, every new list counts for each guest: without it, a game refuses the next newcomer.
+  #newList(before: number) {
+    if (this.#someoneLeft) for (const s of this.#guests()) s.lists++;
+    this.#sendPlayers(this.#before = before);
   }
 
-  // Every change opens a new version of the roster, closed once all have repeated it. The players number their own
-  // proposals too: the host takes the number of one that agrees with it, and goes past the others.
-  #newRoster(version = this.#rosterVersion + 2) {
-    this.#rosterVersion = version;
+  #sendPlayers(before: number, to = this.#guests()) {
+    const all = [this.#me, ...this.#guests()];
+    const old = all.slice(1).filter((s) => s.version < this.#version);
+    if (old.length) this.#agreed = Math.min(...old.map((s) => s.repeated));
+    const data = Buffer.concat([hex("05"), u16(before), hex("01000003"), constantId(this.#me.ip), u16(this.#me.variableId), Buffer.from([all.length, this.#leaving && before < this.#version ? 1 : 0]), u16(this.#version), u16(this.#agreed), zeros(4), ...all.map((x) => this.#record(x))]);
+    for (const s of to) this.#send(s, [{ protocol: 1, port: 0, data }], true, true);
+  }
+
+  // Every change opens the roster again, until all have repeated it closed.
+  #newRoster() {
     for (const s of this.#stations.values()) if (s.rosterAgreed = false, s.joined) this.#sendRoster(s);
   }
 
   #sendRoster(s: Station) {
-    this.#send(s, [{ protocol: 5, port: 100, data: writeRoster({ version: this.#rosterVersion, open: !this.#guests().every((x) => x.rosterAgreed), members: this.#members() }) }], true, true);
+    this.#send(s, [{ protocol: 5, port: 100, data: writeRoster({ mask: everyone(this.#members()), open: !this.#guests().every((x) => x.rosterAgreed), members: this.#members() }) }], true, true);
   }
 
   #record(s: Station) {
     const name = Buffer.concat([Buffer.from([s.name.length, 1]), s.name]);
-    return Buffer.concat([constantId(s.ip), u16(s.variableId), u32(s.ip), u16(GAME_PORT), Buffer.from([s.index]), u16(s.version), zeros(34), hex("0101"), zeros(21), name]);
+    return Buffer.concat([constantId(s.ip), u16(s.variableId), u32(s.ip), u16(GAME_PORT), Buffer.from([s.index]), u16(s.version), zeros(34), hex("0101"), u16(s.lists), zeros(19), name]);
   }
 
   // The players' packets for each other pass through here too: the gate carries them, we only read.
@@ -437,13 +559,15 @@ export class Host {
       if (first) {
         s.joinedAt = performance.now();
         s.intro = this.#lines(0, this.#script.skips[0]![0]);
-        s.version = ++this.#version;
+        s.version = ++this.#version, this.#leaving = false;
       }
       this.#log(`player ${s.index} is "${s.name}"`);
       this.#send(s, [{ protocol: 1, port: 0, data: Buffer.concat([hex("0201080100000000"), randomBytes(4), constantId(this.#me.ip), u16(this.#me.variableId), constantId(s.ip), u16(s.variableId), Buffer.from([s.index]), u16(s.version), u16(s.version - 1)]) }]);
-      this.#sendPlayers(s.version - 1);
+      if (first) this.#newList(this.#someoneLeft ? s.version : s.version - 1);
+      else this.#sendPlayers(this.#before, [s]);
       if (first) this.#newRoster();
     }
+    if (protocol === 1 && b[0] === LEFT) this.#send(s, [{ protocol: 1, port: 0, data: confirmLeft(b, this.#me.ip, this.#version) }], true, true);
     if (protocol === 1 && b[0] === 3) this.#send(s, [{ protocol: 1, port: 0, data: Buffer.concat([hex("04"), randomBytes(4), constantId(s.ip), u16(s.variableId)]) }]);
     const stream = s.streams.find((x) => x.protocol === protocol && x.port === port);
     if (stream) for (const m of stream.receive(b)) {
@@ -451,6 +575,7 @@ export class Host {
       this.#count(s, `${protocol}:${port}`, m);
       this.#log(`= ${s.index} ${protocol.toString(16)}:${port} ${text.slice(0, 240)}`);
       this.#script.milestones.forEach(([at, bytes, from], i) => { if (this.#room.time >= from && this.#room.time <= at && text.includes(asGuest(bytes, s.index))) s.passed.add(i); });
+      if (protocol === 8) this.#heardOfGone(s, `8:${port}`, m);
       if (text.includes(asGuest(SPAWN, s.index))) s.spawns++;
       const vote = readVote(m);
       if (vote) this.#vote.vote(s.index + 1, vote.course);
@@ -463,10 +588,9 @@ export class Host {
     }
     if (protocol === 5 && port === 100) {
       const roster = readRoster(b), seen = JSON.stringify(roster);
-      if (seen !== s.lastRoster) s.lastRoster = seen, this.#log(`player ${s.index} roster ${roster.version} ${roster.open ? "open" : "closed"} ${roster.members.map((x) => x.toString(16))}, ours ${this.#rosterVersion} ${this.#members().map((x) => x.toString(16))}`);
-      if (!s.rosterAgreed && !roster.open && roster.version === this.#rosterVersion && roster.members.join() === this.#members().join()) s.rosterAgreed = true, this.#log(`player ${s.index} agrees on the roster`);
-      if (roster.open && roster.version > this.#rosterVersion) this.#newRoster(roster.members.join() === this.#members().join() ? roster.version : roster.version + 1);
-      else this.#sendRoster(s);
+      if (seen !== s.lastRoster) s.lastRoster = seen, this.#log(`player ${s.index} roster ${roster.mask} ${roster.open ? "open" : "closed"} ${roster.members.map((x) => x.toString(16))}, ours ${this.#members().map((x) => x.toString(16))}`);
+      if (!s.rosterAgreed && !roster.open && roster.members.join() === this.#members().join()) s.rosterAgreed = true, this.#log(`player ${s.index} agrees on the roster`);
+      this.#sendRoster(s);
     }
     const room = this.#room;
     if (room.goAt && room.section === undefined && performance.now() - room.goAt > FORMATION_MS) room.section = sectionOf({ protocol, port, data: b } as Message, HOST_KART + s.index) ?? undefined;
@@ -481,7 +605,9 @@ export class Host {
     if (event) this.#recorder?.event(event);
     if (event && EVENT_NAMES[event.type]) this.#log(`event ${EVENT_NAMES[event.type]} from kart ${event.entity}`);
     if (protocol === 3 && b[0] === 0) this.#ping(s, b.readBigUInt64BE(1), true);
-    if (protocol === 1 && b[0] === 6) { s.repeated = b.readUInt16BE(b.length - 2), s.joined = true; this.#sendRoster(s); this.#log(`player ${s.index} accepted the player list`); }
+    if (protocol === 1 && b[0] === 6) { s.repeated = b.readUInt16BE(b.length - 2), s.joined = true; this.#sendRoster(s);
+      if (this.#leaving && this.#guests().every((x) => x.repeated === this.#version)) this.#leaving = false, this.#newList(this.#version);
+      this.#log(`player ${s.index} accepted the player list`); }
   }
 }
 

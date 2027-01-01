@@ -55,6 +55,23 @@ function racingShift(b: Buffer, start: number): number | null {
   return shift !== undefined && bits(b, start + RACING_BIT + shift, 6) === RACING ? shift : null;
 }
 
+// The first kart of the message, as the record of one the computer drives: 5 bits more, after the one that tells the longer form.
+const COMPUTER_BIT = 240, COMPUTER = 0b00011, COMPUTER_BITS = 5;
+export function asComputer(b: Buffer, id: number): Buffer {
+  const batch = b[0]! & 1, from = batch ? 29 : 17, length = (batch ? 12 + bits(b, 1, 11) : b.length * 8) - from;
+  const at = COMPUTER_BIT + bits(b, from + COMPUTER_BIT, 1), out = Buffer.alloc(Math.ceil((17 + length + COMPUTER_BITS) / 8));
+  writeBits(out, 1, 16, id), writeBits(out, 17 + at, COMPUTER_BITS, COMPUTER);
+  for (let i = 0; i < length; i++) writeBits(out, 17 + i + (i < at ? 0 : COMPUTER_BITS), 1, bits(b, from + i, 1));
+  return out;
+}
+
+// A kart that is announced but not on the track yet.
+export function emptyKart(id: number): Buffer {
+  const b = Buffer.alloc(12);
+  writeBits(b, 1, 16, id), writeBits(b, 17 + 30, 2, 0b11);
+  return b;
+}
+
 export function sectionOf(m: Message, entity: number): number | null {
   let section: number | null = null;
   forEachRecord(m, (id, start) => {
